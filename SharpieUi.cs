@@ -465,6 +465,8 @@ internal sealed class SharpieUi : IDisposable
         var mouse = ImGui.GetMousePos();
         var viewportMouse = mouse - ImGuiHelpers.MainViewport.Pos;
         hover = picker.Pick(player, viewportMouse);
+        if (hover == null && picker.TryGetCursor(out var gameCursor))
+            hover = picker.Pick(player, gameCursor);
         var stampPixels = MathF.Max(24f, placeScale * ImGuiHelpers.MainViewport.Size.Y);
 
         var draw = ImGui.GetForegroundDrawList();
@@ -477,7 +479,9 @@ internal sealed class SharpieUi : IDisposable
             draw.AddRect(min, max, Color(Magenta), 2f, ImDrawFlags.None, 1.5f);
         }
 
-        var hint = hover == null ? "Aim at " + player.Name + "'s skin." : "Click to stamp.";
+        var hint = hover == null
+            ? (picker.MissReason.Length > 0 ? picker.MissReason : "Aim at " + player.Name + "'s skin.")
+            : "Click to stamp.";
         var hintSize = ImGui.CalcTextSize(hint);
         var hintPos = mouse + new Vector2(stampPixels * 0.5f + 8f, 8f);
         draw.AddRectFilled(hintPos - new Vector2(6f, 4f), hintPos + hintSize + new Vector2(6f, 4f), Color(Panel), 6f);

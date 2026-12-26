@@ -18,4 +18,4 @@ https://raw.githubusercontent.com/Chomuqo/Sharpie/main/pluginmaster.json
 
 `/sharpie` opens the stamp window. Draw on the canvas, click Stamp, then click the body.
 
-Both people need Sharpie, and PlayerSync needs to be syncing you with each other. Clear puts the original skin back.
+Both people need Sharpie, and PlayerSync needs to be syncing you with each other. The footer has to say a Sharpie pair is linked before the other person can see the stamp. Clear puts the original skin back.

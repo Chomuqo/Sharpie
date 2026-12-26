@@ -8,7 +8,6 @@ using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
-using Lumina.Data.Files;
 using RenderModel = FFXIVClientStructs.FFXIV.Client.Graphics.Render.Model;
 using SceneObjectType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType;
 using GameRay = FFXIVClientStructs.FFXIV.Client.Graphics.Ray;
@@ -56,9 +55,11 @@ internal sealed class BodyPicker
     private readonly IDataManager data;
     private readonly IPluginLog log;
     private readonly Dictionary<string, PickModel?> models = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> failedAt = new(StringComparer.OrdinalIgnoreCase);
     private ulong posedId;
     private long posedAt;
     private List<PosedSkin> posedCache = [];
+    public string MissReason { get; private set; } = "";
 
     public BodyPicker(IDataManager data, IPluginLog log)
     {
@@ -75,34 +76,57 @@ internal sealed class BodyPicker
         catch (Exception ex)
         {
             log.Warning(ex, "Sharpie body pick failed.");
+            MissReason = "Could not read that body.";
             return null;
         }
     }
 
     private unsafe BodyPick? PickCore(ICharacter character, Vector2 screen)
     {
+        MissReason = "";
         if (character.Address == 0)
+        {
+            MissReason = "That character is not drawn.";
             return null;
+        }
 
         var camera = CameraManager.Instance();
         if (camera == null || camera->CurrentCamera == null)
+        {
+            MissReason = "The camera is not ready.";
             return null;
+        }
 
         GameRay ray = camera->CurrentCamera->ScreenPointToRay(ToDevice(screen));
         var origin = new Vector3(ray.Origin.X, ray.Origin.Y, ray.Origin.Z);
         var direction = Vector3.Normalize(new Vector3(ray.Direction.X, ray.Direction.Y, ray.Direction.Z));
         if (direction.LengthSquared() < 0.5f)
+        {
+            MissReason = "Could not aim at that spot.";
             return null;
+        }
 
         var drawn = ((GameObject*)character.Address)->GetDrawObject();
         if (drawn == null || drawn->GetObjectType() != SceneObjectType.CharacterBase)
+        {
+            MissReason = "That character is not drawn.";
             return null;
+        }
 
         var characterBase = (CharacterBase*)drawn;
         if (characterBase->GetModelType() != CharacterBase.ModelType.Human)
+        {
+            MissReason = "That character is not a player body.";
             return null;
+        }
 
         var skins = PoseSkin(character);
+        if (skins.Count == 0)
+        {
+            MissReason = "Could not read " + character.Name + "'s body mesh.";
+            return null;
+        }
+
         BodyPick? best = null;
         var bestDistance = float.MaxValue;
         foreach (var skin in skins)
@@ -128,6 +152,8 @@ internal sealed class BodyPicker
             }
         }
 
+        if (best == null)
+            MissReason = "Aim at " + character.Name + "'s skin.";
         return best;
     }
 
@@ -652,38 +678,44 @@ internal sealed class BodyPicker
     {
         if (path.Length == 0)
             return null;
-        if (models.TryGetValue(path, out var cached))
+        if (models.TryGetValue(path, out var cached) && cached != null)
             return cached;
+        if (failedAt.TryGetValue(path, out var failed) && Environment.TickCount64 - failed < 1000)
+            return null;
 
         try
         {
-            byte[]? bytes = null;
-            if (SkinProbe.IsDiskPath(path) || System.IO.Path.IsPathRooted(path))
-            {
-                if (System.IO.File.Exists(path))
-                    bytes = System.IO.File.ReadAllBytes(path);
-            }
-            else
-            {
-                bytes = data.GetFile<MdlFile>(path)?.Data;
-            }
-
+            var bytes = ReadModel(path);
             if (bytes == null || bytes.Length < 68)
             {
-                models[path] = null;
+                failedAt[path] = Environment.TickCount64;
                 return null;
             }
 
             var loaded = MdlPickMesh.Parse(bytes);
             models[path] = loaded;
+            failedAt.Remove(path);
             return loaded;
         }
         catch (Exception ex)
         {
             log.Warning(ex, "Sharpie could not load model {Path}.", path);
-            models[path] = null;
+            failedAt[path] = Environment.TickCount64;
             return null;
         }
+    }
+
+    private byte[]? ReadModel(string path)
+    {
+        path = SkinProbe.ResolvePath(path);
+        if (SkinProbe.IsDiskPath(path) || System.IO.Path.IsPathRooted(path))
+        {
+            if (System.IO.File.Exists(path))
+                return System.IO.File.ReadAllBytes(path);
+            return null;
+        }
+
+        return data.GetFile(path)?.Data;
     }
 
     private static unsafe string ModelPath(CharacterBase* characterBase, int slot)
