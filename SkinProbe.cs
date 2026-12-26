@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using Dalamud.Game.ClientState.Objects.Types;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
@@ -22,12 +23,16 @@ internal sealed class SkinHit
 internal static class SkinProbe
 {
     private static readonly string[] SlotNames = ["Head", "Body", "Hands", "Legs", "Feet"];
+    private static ushort currentIndex;
+    internal static ushort CurrentIndex => currentIndex;
 
     public static unsafe List<SkinHit> Read(ICharacter character)
     {
         var hits = new List<SkinHit>();
         if (character.Address == 0)
             return hits;
+
+        currentIndex = character.ObjectIndex;
 
         var drawn = ((GameObject*)character.Address)->GetDrawObject();
         if (drawn == null || drawn->GetObjectType() != SceneObjectType.CharacterBase)
@@ -62,6 +67,7 @@ internal static class SkinProbe
         if (!TryGetHuman(character, out var human, out var characterBase))
             return null;
 
+        currentIndex = character.ObjectIndex;
         var slot = Array.IndexOf(SlotNames, slotName);
         if (slot < 0)
             return null;
@@ -254,38 +260,98 @@ internal static class SkinProbe
             bestScore = score;
         }
 
+        if ((slot == "Body" || slot == "Legs") && (hit.Diffuse.Length == 0 || !IsDiffuse(NameOf(hit.Diffuse))))
+            PreferLargestDiskTexture(hit);
+
         hit.Layout = GuessLayout(hit.Material, hit.Diffuse);
         return hit;
+    }
+
+    private static void PreferLargestDiskTexture(SkinHit hit)
+    {
+        var bestPath = "";
+        long bestSize = 0;
+        foreach (var texture in hit.Textures)
+        {
+            if (!IsDiskPath(texture) || !texture.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) || IsMap(NameOf(texture)) || IsMap(texture))
+                continue;
+            if (!File.Exists(texture))
+                continue;
+
+            var size = new FileInfo(texture).Length;
+            if (size <= bestSize)
+                continue;
+
+            bestSize = size;
+            bestPath = texture;
+        }
+
+        if (bestPath.Length > 0)
+            hit.Diffuse = bestPath;
     }
 
     private static int MaterialScore(SkinHit hit)
     {
         var score = DiffuseScore(hit.Diffuse);
-        var text = hit.Material + " " + hit.Diffuse;
+        var text = NameOf(hit.Material) + " " + NameOf(hit.Diffuse);
         if (Contains(text, "bibo"))
             score += 40;
         if (Contains(text, "tfgen3") || Contains(text, "tf3gen3"))
             score += 10;
-        if (Contains(hit.Material, "b0001") || Contains(hit.Material, "skin"))
+        if (Contains(NameOf(hit.Material), "b0001") || Contains(NameOf(hit.Material), "skin"))
             score += 8;
         return score;
     }
 
     internal static int DiffuseScore(string path)
     {
-        if (!IsDiffuse(path))
+        var named = NameOf(path);
+        if (IsMap(named) || IsMap(path))
             return 0;
-        if (Contains(path, "bibo") && Contains(path, "base"))
+        if (!IsDiffuse(named))
+            return IsDiskPath(path) && path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) && named.Equals(path, StringComparison.OrdinalIgnoreCase) ? 12 : 0;
+        if (Contains(named, "bibo") && Contains(named, "base"))
             return 100;
-        if (Contains(path, "_base.tex"))
+        if (Contains(named, "_base.tex"))
             return 90;
-        if (Contains(path, "tfgen3") || Contains(path, "tf3gen3"))
+        if (Contains(named, "tfgen3") || Contains(named, "tf3gen3"))
             return 80;
-        if (Contains(path, "_b_d.tex"))
+        if (Contains(named, "_b_d.tex"))
             return 70;
-        if (Contains(path, "_d.tex"))
+        if (Contains(named, "_d.tex"))
             return 50;
         return 10;
+    }
+
+    internal static string NameOf(string path)
+    {
+        if (path.Length == 0)
+            return path;
+
+        var best = path;
+        var bestScore = NamedScore(path);
+        foreach (var game in PenumbraPaths.Reverse(path, currentIndex))
+        {
+            var named = ResolvePath(game.Replace('\\', '/'));
+            var score = NamedScore(named);
+            if (score <= bestScore)
+                continue;
+            best = named;
+            bestScore = score;
+        }
+
+        return best;
+    }
+
+    private static int NamedScore(string path)
+    {
+        if (IsDiffuse(path))
+            return 3;
+        if (Contains(path, "bibo") || Contains(path, "b0001") || Contains(path, "skin") || Contains(path, ".mtrl") || Contains(path, ".mdl"))
+            return 2;
+        if (Contains(path, "chara/"))
+            return 1;
+        return 0;
     }
 
     private static bool LooksLikeBody(SkinHit hit)
@@ -304,7 +370,7 @@ internal static class SkinProbe
 
     internal static string GuessLayout(string material, string diffuse)
     {
-        var text = material + " " + diffuse;
+        var text = NameOf(material) + " " + NameOf(diffuse);
         if (Contains(text, "bibo_") || Contains(text, "_bibo.mtrl"))
             return "Bibo layout";
         if (Contains(text, "tfgen3") || Contains(text, "tf3gen3"))
@@ -315,17 +381,20 @@ internal static class SkinProbe
             return "modded skin";
         if (Contains(text, "_b_d.tex") || Contains(text, "_b.mtrl"))
             return "TBSE / Gen3 compat";
-        if (Contains(diffuse, "chara/human/") && Contains(diffuse, "_base.tex"))
+        if (Contains(NameOf(diffuse), "chara/human/") && Contains(NameOf(diffuse), "_base.tex"))
             return "Vanilla";
-        if (Contains(material, "_a.mtrl") && diffuse.Length == 0)
+        if (Contains(NameOf(material), "_a.mtrl") && diffuse.Length == 0)
             return "Vanilla";
         return "loaded skin";
     }
 
+    internal static bool IsMap(string path)
+        => Contains(path, "_norm") || Contains(path, "_n.tex") || Contains(path, "mask") || Contains(path, "_s.tex")
+            || Contains(path, "_spec") || Contains(path, "occlusion") || Contains(path, "_id.tex");
+
     internal static bool IsDiffuse(string path)
     {
-        if (Contains(path, "_norm") || Contains(path, "_n.tex") || Contains(path, "mask") || Contains(path, "_s.tex")
-            || Contains(path, "_spec") || Contains(path, "occlusion") || Contains(path, "_id.tex"))
+        if (IsMap(path))
             return false;
 
         return Contains(path, "_base.tex")

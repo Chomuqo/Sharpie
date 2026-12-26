@@ -3,7 +3,7 @@
     "Author": "Shia",
     "Name": "Sharpie",
     "InternalName": "Sharpie",
-    "AssemblyVersion": "0.1.1.0",
+    "AssemblyVersion": "0.1.2.0",
     "Punchline": "Temporarily stamps a nearby player's skin.",
     "Description": "Client-side overlay. Clones a nearby player's bound skin diffuse, stamps it, and swaps only that character when the texture is not shared. Nearby PlayerSync pairs who also run Sharpie can receive the stamp through Sharpie's own server. Clear, redraw, zone change, and unload restore the original. Nothing is written to Penumbra and nothing is sent to the game server.",
     "ApplicableVersion": "any",
@@ -16,6 +16,6 @@
     "DalamudApiLevel": 15,
     "DownloadLinkInstall": "https://github.com/Chomuqo/Sharpie/releases/latest/download/latest.zip",
     "DownloadLinkUpdate": "https://github.com/Chomuqo/Sharpie/releases/latest/download/latest.zip",
-    "LastUpdate": 1798262573
+    "LastUpdate": 1798274761
   }
 ]

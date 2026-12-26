@@ -10,6 +10,7 @@ using FFXIVClientStructs.FFXIV.Client.Graphics.Kernel;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Render;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using FFXIVClientStructs.FFXIV.Client.System.Resource.Handle;
+using Lumina.Data;
 using Lumina.Data.Files;
 using SceneObjectType = FFXIVClientStructs.FFXIV.Client.Graphics.Scene.ObjectType;
 using GpuTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
@@ -724,7 +725,12 @@ internal sealed class SkinOverlay : IDisposable
             {
                 if (!File.Exists(path))
                     return null;
-                return data.GameData.GetFileFromDisk<TexFile>(path, Path.GetFileName(path));
+
+                var disk = data.GameData.GetFileFromDisk<TexFile>(path, Path.GetFileName(path));
+                if (disk != null)
+                    return disk;
+
+                return LoadTexBytes(File.ReadAllBytes(path));
             }
 
             return data.GetFile<TexFile>(path);
@@ -734,6 +740,18 @@ internal sealed class SkinOverlay : IDisposable
             log.Warning(ex, "Sharpie could not load {Path}.", path);
             return null;
         }
+    }
+
+    private static TexFile? LoadTexBytes(byte[] bytes)
+    {
+        if (bytes.Length < 80)
+            return null;
+
+        var tex = new TexFile();
+        typeof(FileResource).GetProperty("Data")?.SetValue(tex, bytes);
+        typeof(FileResource).GetProperty("Reader")?.SetValue(tex, new LuminaBinaryReader(bytes, Lumina.Data.Structs.PlatformId.Win32));
+        tex.LoadFile();
+        return tex.ImageData == null || tex.ImageData.Length == 0 ? null : tex;
     }
 
     private static void Composite(byte[] skin, int width, int height, StampDesign design)

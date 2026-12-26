@@ -60,6 +60,7 @@ internal sealed class BodyPicker
     private long posedAt;
     private List<PosedSkin> posedCache = [];
     public string MissReason { get; private set; } = "";
+    private string PoseMiss = "";
 
     public BodyPicker(IDataManager data, IPluginLog log)
     {
@@ -123,7 +124,7 @@ internal sealed class BodyPicker
         var skins = PoseSkin(character);
         if (skins.Count == 0)
         {
-            MissReason = "Could not read " + character.Name + "'s body mesh.";
+            MissReason = PoseMiss.Length > 0 ? PoseMiss : "Could not read " + character.Name + "'s body mesh.";
             return null;
         }
 
@@ -164,10 +165,15 @@ internal sealed class BodyPicker
             return posedCache;
 
         var skins = new List<PosedSkin>();
+        var loadedAny = false;
+        PoseMiss = "";
         try
         {
             if (!TryGetPose(character, out var characterBase, out var bones, out var world))
+            {
+                PoseMiss = "Could not read " + character.Name + "'s pose.";
                 return skins;
+            }
 
             var hits = SkinProbe.Read(character);
             var grouped = new Dictionary<string, PosedSkin>(StringComparer.OrdinalIgnoreCase);
@@ -176,6 +182,7 @@ internal sealed class BodyPicker
                 var loaded = Load(ModelPath(characterBase, slot));
                 if (loaded == null)
                     continue;
+                loadedAny = true;
 
                 var model = characterBase->Models != null && slot < characterBase->SlotCount ? characterBase->Models[slot] : null;
                 var slotSkin = hits.Find(item => item.Slot == SlotNames[slot] && item.Diffuse.Length > 0);
@@ -220,7 +227,13 @@ internal sealed class BodyPicker
         catch (Exception ex)
         {
             log.Warning(ex, "Sharpie could not pose the skin.");
+            PoseMiss = "Could not read " + character.Name + "'s body mesh.";
         }
+
+        if (skins.Count == 0 && PoseMiss.Length == 0)
+            PoseMiss = loadedAny
+                ? "Could not match " + character.Name + "'s skin on the body mesh."
+                : "Could not read " + character.Name + "'s body mesh.";
 
         posedId = character.GameObjectId;
         posedAt = now;
@@ -450,10 +463,16 @@ internal sealed class BodyPicker
                 var path = SkinProbe.ResolvePath(SkinProbe.ReadName(drawn->MaterialResourceHandle->FileName));
                 if (LooksLikeSkinMaterial(path) || LooksLikeSkinMaterial(local))
                     return FallbackDiffuse(slotSkin, hits);
+
+                if (slotSkin != null && slotSkin.Diffuse.Length > 0 && UsesDiffuse(drawn->MaterialResourceHandle, slotSkin.Diffuse))
+                    return slotSkin.Diffuse;
             }
         }
 
-        return LooksLikeSkinMaterial(local) ? FallbackDiffuse(slotSkin, hits) : "";
+        if (LooksLikeSkinMaterial(local))
+            return FallbackDiffuse(slotSkin, hits);
+
+        return "";
     }
 
     private static bool KnownSkin(string diffuse, List<SkinHit> hits)
@@ -464,7 +483,8 @@ internal sealed class BodyPicker
                 return true;
         }
 
-        return SkinProbe.IsDiffuse(diffuse) && (Contains(diffuse, "bibo") || Contains(diffuse, "b0001") || Contains(diffuse, "skin") || Contains(diffuse, "_base.tex"));
+        var named = SkinProbe.NameOf(diffuse);
+        return SkinProbe.IsDiffuse(named) && (Contains(named, "bibo") || Contains(named, "b0001") || Contains(named, "skin") || Contains(named, "_base.tex") || Contains(named, "chara/human/"));
     }
 
     private static string FallbackDiffuse(SkinHit? slotSkin, List<SkinHit> hits)
@@ -486,7 +506,8 @@ internal sealed class BodyPicker
         if (path.Length == 0 || Contains(path, "pube") || Contains(path, "pierc"))
             return false;
 
-        return Contains(path, "bibo") || Contains(path, "b0001") || Contains(path, "skin") || Contains(path, "f0001");
+        var named = SkinProbe.NameOf(path);
+        return Contains(named, "bibo") || Contains(named, "b0001") || Contains(named, "skin") || Contains(named, "f0001");
     }
 
     private static unsafe bool IsSkinMesh(RenderModel* model, PickModel loaded, PickMesh mesh, SkinHit skin)
@@ -712,7 +733,22 @@ internal sealed class BodyPicker
         {
             if (System.IO.File.Exists(path))
                 return System.IO.File.ReadAllBytes(path);
-            return null;
+        }
+        else
+        {
+            var game = data.GetFile(path)?.Data;
+            if (game != null)
+                return game;
+        }
+
+        foreach (var resolved in PenumbraPaths.Reverse(path, SkinProbe.CurrentIndex))
+        {
+            var named = SkinProbe.ResolvePath(resolved.Replace('\\', '/'));
+            if (named.Length == 0 || named.Equals(path, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var bytes = data.GetFile(named)?.Data;
+            if (bytes != null)
+                return bytes;
         }
 
         return data.GetFile(path)?.Data;
