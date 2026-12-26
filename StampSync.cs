@@ -35,9 +35,8 @@ internal sealed class StampSync : IDisposable
     private List<UvInk>? pendingPush;
     private string pendingClear = "";
     private bool pendingClearAll;
-    private bool helloNow = true;
-    private long nextHello;
-    private long nextPull;
+    private bool syncNow = true;
+    private long nextSync;
     private Task? loop;
 
     public string Status { get; private set; } = "Sync is starting.";
@@ -65,8 +64,8 @@ internal sealed class StampSync : IDisposable
     {
         lock (gate)
         {
-            if (self != selfHash)
-                helloNow = true;
+            if (self != selfHash || !SameHashes(nearby, nearbyHashes))
+                syncNow = true;
             self = selfHash;
             nearby = nearbyHashes;
         }
@@ -80,7 +79,7 @@ internal sealed class StampSync : IDisposable
         {
             pendingPushTarget = targetHash;
             pendingPush = layers;
-            helloNow = true;
+            syncNow = true;
         }
     }
 
@@ -92,7 +91,7 @@ internal sealed class StampSync : IDisposable
         {
             pendingClear = targetHash;
             pendingPush = null;
-            helloNow = true;
+            syncNow = true;
         }
     }
 
@@ -102,7 +101,7 @@ internal sealed class StampSync : IDisposable
         {
             pendingClearAll = true;
             pendingPush = null;
-            helloNow = true;
+            syncNow = true;
         }
     }
 
@@ -233,7 +232,7 @@ internal sealed class StampSync : IDisposable
         List<UvInk>? pushLayers;
         string clearTarget;
         bool clearAll;
-        bool hello;
+        bool sync;
         lock (gate)
         {
             selfHash = self;
@@ -246,67 +245,31 @@ internal sealed class StampSync : IDisposable
             pendingClear = "";
             clearAll = pendingClearAll;
             pendingClearAll = false;
-            hello = helloNow || Environment.TickCount64 >= nextHello;
-            helloNow = false;
+            sync = syncNow || Environment.TickCount64 >= nextSync;
+            syncNow = false;
         }
 
         if (selfHash.Length == 0)
             return;
 
-        if (hello)
-        {
-            var doc = await PostAsync(new { action = "hello", token, self = selfHash, nearby = nearbyHashes }, ct);
-            nextHello = Environment.TickCount64 + 2000;
-            if (doc.TryGetProperty("error", out _))
-            {
-                Status = Text(doc, "error");
-                return;
-            }
-        }
-
-        if (clearAll)
-            await PostAsync(new { action = "clear", token }, ct);
-        else if (clearTarget.Length > 0)
-            await PostAsync(new { action = "clear", token, target = clearTarget }, ct);
-
-        if (pushLayers != null && pushTarget.Length > 0)
-        {
-            var layers = new List<object>();
-            foreach (var layer in pushLayers)
-            {
-                layers.Add(new
-                {
-                    slot = layer.Slot,
-                    path = layer.Path,
-                    width = layer.Width,
-                    height = layer.Height,
-                    x = layer.X,
-                    y = layer.Y,
-                    w = layer.W,
-                    h = layer.H,
-                    pixels = Convert.ToBase64String(layer.Pixels),
-                });
-            }
-
-            var pushed = await PostAsync(new { action = "push", token, target = pushTarget, layers }, ct);
-            if (pushed.TryGetProperty("error", out _))
-                Status = Text(pushed, "error");
-        }
-
-        if (Environment.TickCount64 < nextPull)
+        var mutate = clearAll || clearTarget.Length > 0 || (pushLayers != null && pushTarget.Length > 0);
+        if (!sync && !mutate)
             return;
-        nextPull = Environment.TickCount64 + 1000;
 
         Dictionary<string, string> knownCopy;
         lock (gate)
             knownCopy = new Dictionary<string, string>(known);
 
-        var pulled = await PostAsync(new { action = "pull", token, known = knownCopy }, ct);
+        var pulled = await PostAsync(new { action = "sync", token, self = selfHash, nearby = nearbyHashes, known = knownCopy }, ct);
         if (pulled.TryGetProperty("error", out _))
         {
             Status = Text(pulled, "error");
+            Remember(pushTarget, pushLayers, clearTarget, clearAll);
+            nextSync = Environment.TickCount64 + 2000;
             return;
         }
+
+        nextSync = Environment.TickCount64 + 10000;
 
         var batch = ReadBatch(pulled);
         inbox.Enqueue(batch);
@@ -317,6 +280,57 @@ internal sealed class StampSync : IDisposable
                 known[stamp.Id] = stamp.Version;
             foreach (var pair in batch.Unchanged)
                 known[pair.Key] = pair.Value;
+        }
+
+        if (clearAll)
+            await PostAsync(new { action = "clear", token }, ct);
+        else if (clearTarget.Length > 0)
+            await PostAsync(new { action = "clear", token, target = clearTarget }, ct);
+
+        if (pushLayers == null || pushTarget.Length == 0)
+            return;
+
+        var layers = new List<object>();
+        foreach (var layer in pushLayers)
+        {
+            layers.Add(new
+            {
+                slot = layer.Slot,
+                path = layer.Path,
+                width = layer.Width,
+                height = layer.Height,
+                x = layer.X,
+                y = layer.Y,
+                w = layer.W,
+                h = layer.H,
+                pixels = Convert.ToBase64String(layer.Pixels),
+            });
+        }
+
+        var pushed = await PostAsync(new { action = "push", token, target = pushTarget, layers }, ct);
+        if (pushed.TryGetProperty("error", out _))
+        {
+            Status = Text(pushed, "error");
+            Remember(pushTarget, pushLayers, "", false);
+        }
+    }
+
+    private void Remember(string pushTarget, List<UvInk>? pushLayers, string clearTarget, bool clearAll)
+    {
+        lock (gate)
+        {
+            if (pushLayers != null && pendingPush == null)
+            {
+                pendingPushTarget = pushTarget;
+                pendingPush = pushLayers;
+            }
+
+            if (clearAll)
+                pendingClearAll = true;
+            else if (clearTarget.Length > 0 && pendingClear.Length == 0)
+                pendingClear = clearTarget;
+
+            syncNow = true;
         }
     }
 
@@ -443,6 +457,19 @@ internal sealed class StampSync : IDisposable
         if (doc.ValueKind != JsonValueKind.Object)
             throw new HttpRequestException("Sharpie sync refused the request.");
         return doc;
+    }
+
+    private static bool SameHashes(List<string> left, List<string> right)
+    {
+        if (left.Count != right.Count)
+            return false;
+        foreach (var hash in left)
+        {
+            if (!right.Contains(hash))
+                return false;
+        }
+
+        return true;
     }
 
     private static IPlayerCharacter? Find(IObjectTable objects, string hash)
