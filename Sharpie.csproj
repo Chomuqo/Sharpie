@@ -1,0 +1,13 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Version>0.1.0.0</Version>
+    <Author>Shia</Author>
+    <Name>Sharpie</Name>
+    <RepoUrl>https://github.com/Chomuqo/Sharpie</RepoUrl>
+    <Punchline>Temporarily stamps a nearby player's skin.</Punchline>
+    <Tags>ui;roleplay;utility</Tags>
+    <Description>Client-side overlay. Clones a nearby player's bound skin diffuse, stamps it, and swaps only that character when the texture is not shared. Nearby PlayerSync pairs who also run Sharpie can receive the stamp through Sharpie's own server. Clear, redraw, zone change, and unload restore the original. Nothing is written to Penumbra and nothing is sent to the game server.</Description>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,492 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Dalamud.Game.ClientState.Objects.SubKinds;
+using Dalamud.Plugin.Services;
+
+namespace Sharpie;
+
+internal sealed class StampSync : IDisposable
+{
+    private const string PublishableKey = "sb_publishable_3jsCUrDLOTbLeWyTqDeEtA_u1FU97qm";
+    private readonly IPluginLog log;
+    private readonly string token;
+    private readonly HttpClient http = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+    {
+        BaseAddress = new Uri("https://ibyzuxlmxodzrhprtcah.supabase.co/functions/v1/"),
+        Timeout = TimeSpan.FromSeconds(20),
+    };
+    private readonly ConcurrentQueue<RemoteBatch> inbox = new();
+    private readonly Dictionary<string, string> known = [];
+    private readonly Dictionary<string, RemoteStamp> remotes = [];
+    private readonly HashSet<string> liveAuthors = [];
+    private readonly Dictionary<string, long> retryAt = [];
+    private readonly object gate = new();
+    private readonly CancellationTokenSource stop = new();
+    private string self = "";
+    private List<string> nearby = [];
+    private string pendingPushTarget = "";
+    private List<UvInk>? pendingPush;
+    private string pendingClear = "";
+    private bool pendingClearAll;
+    private bool helloNow = true;
+    private long nextHello;
+    private long nextPull;
+    private Task? loop;
+
+    public string Status { get; private set; } = "Sync is starting.";
+    public int Linked { get; private set; }
+
+    public StampSync(IPluginLog log, string configDirectory)
+    {
+        this.log = log;
+        Directory.CreateDirectory(configDirectory);
+        var path = Path.Combine(configDirectory, "sync.token");
+        if (File.Exists(path))
+            token = File.ReadAllText(path).Trim();
+        else
+            token = "";
+        if (token.Length != 64)
+        {
+            token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            File.WriteAllText(path, token);
+        }
+
+        loop = Task.Run(RunAsync);
+    }
+
+    public void SetPresence(string selfHash, List<string> nearbyHashes)
+    {
+        lock (gate)
+        {
+            if (self != selfHash)
+                helloNow = true;
+            self = selfHash;
+            nearby = nearbyHashes;
+        }
+    }
+
+    public void Push(string targetHash, List<UvInk> layers)
+    {
+        if (targetHash.Length == 0 || layers.Count == 0)
+            return;
+        lock (gate)
+        {
+            pendingPushTarget = targetHash;
+            pendingPush = layers;
+            helloNow = true;
+        }
+    }
+
+    public void ClearTarget(string targetHash)
+    {
+        if (targetHash.Length == 0)
+            return;
+        lock (gate)
+        {
+            pendingClear = targetHash;
+            pendingPush = null;
+            helloNow = true;
+        }
+    }
+
+    public void ClearAll()
+    {
+        lock (gate)
+        {
+            pendingClearAll = true;
+            pendingPush = null;
+            helloNow = true;
+        }
+    }
+
+    public void Apply(SkinOverlay overlay, IObjectTable objects)
+    {
+        while (inbox.TryDequeue(out var batch))
+        {
+            Linked = batch.Linked;
+            Status = batch.Status;
+            liveAuthors.Clear();
+            foreach (var author in batch.LiveAuthors)
+                liveAuthors.Add(author);
+
+            var keep = new HashSet<string>();
+            foreach (var pair in batch.Unchanged)
+                keep.Add(pair.Key);
+            foreach (var stamp in batch.Stamps)
+            {
+                remotes[stamp.Id] = stamp;
+                keep.Add(stamp.Id);
+                liveAuthors.Add(stamp.Author);
+            }
+
+            var drop = new List<string>();
+            foreach (var id in remotes.Keys)
+            {
+                if (!keep.Contains(id))
+                    drop.Add(id);
+            }
+
+            foreach (var id in drop)
+                remotes.Remove(id);
+        }
+
+        foreach (var stamp in remotes.Values)
+        {
+            if (stamp.Author == self || overlay.HasRemote(stamp.Target, stamp.Author, stamp.Version))
+                continue;
+            var key = stamp.Author + ":" + stamp.Target + ":" + stamp.Version;
+            if (retryAt.TryGetValue(key, out var next) && Environment.TickCount64 < next)
+                continue;
+            var character = Find(objects, stamp.Target);
+            if (character == null)
+                continue;
+            overlay.ApplyRemote(character, stamp.Target, stamp.Author, stamp.Version, CloneLayers(stamp.Layers));
+            if (!overlay.HasRemote(stamp.Target, stamp.Author, stamp.Version))
+                retryAt[key] = Environment.TickCount64 + 1000;
+        }
+
+        overlay.DropMissingRemotes(liveAuthors);
+    }
+
+    private static List<UvInk> CloneLayers(List<UvInk> layers)
+    {
+        var copy = new List<UvInk>();
+        foreach (var layer in layers)
+        {
+            var pixels = new byte[layer.Pixels.Length];
+            Buffer.BlockCopy(layer.Pixels, 0, pixels, 0, pixels.Length);
+            copy.Add(new UvInk
+            {
+                Author = layer.Author,
+                Version = layer.Version,
+                Slot = layer.Slot,
+                Path = layer.Path,
+                Width = layer.Width,
+                Height = layer.Height,
+                X = layer.X,
+                Y = layer.Y,
+                W = layer.W,
+                H = layer.H,
+                Pixels = pixels,
+            });
+        }
+
+        return copy;
+    }
+
+    public void Dispose()
+    {
+        stop.Cancel();
+        try
+        {
+            PostAsync(new { action = "leave", token }, CancellationToken.None).GetAwaiter().GetResult();
+        }
+        catch (Exception)
+        {
+        }
+
+        http.Dispose();
+        stop.Dispose();
+    }
+
+    private async Task RunAsync()
+    {
+        while (!stop.IsCancellationRequested)
+        {
+            try
+            {
+                await StepAsync(stop.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Status = "Sync server did not answer.";
+                log.Warning(ex, "Sharpie sync failed.");
+            }
+
+            try
+            {
+                await Task.Delay(250, stop.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task StepAsync(CancellationToken ct)
+    {
+        string selfHash;
+        List<string> nearbyHashes;
+        string pushTarget;
+        List<UvInk>? pushLayers;
+        string clearTarget;
+        bool clearAll;
+        bool hello;
+        lock (gate)
+        {
+            selfHash = self;
+            nearbyHashes = [.. nearby];
+            pushTarget = pendingPushTarget;
+            pushLayers = pendingPush;
+            pendingPush = null;
+            pendingPushTarget = "";
+            clearTarget = pendingClear;
+            pendingClear = "";
+            clearAll = pendingClearAll;
+            pendingClearAll = false;
+            hello = helloNow || Environment.TickCount64 >= nextHello;
+            helloNow = false;
+        }
+
+        if (selfHash.Length == 0)
+            return;
+
+        if (hello)
+        {
+            var doc = await PostAsync(new { action = "hello", token, self = selfHash, nearby = nearbyHashes }, ct);
+            nextHello = Environment.TickCount64 + 2000;
+            if (doc.TryGetProperty("error", out _))
+            {
+                Status = Text(doc, "error");
+                return;
+            }
+        }
+
+        if (clearAll)
+            await PostAsync(new { action = "clear", token }, ct);
+        else if (clearTarget.Length > 0)
+            await PostAsync(new { action = "clear", token, target = clearTarget }, ct);
+
+        if (pushLayers != null && pushTarget.Length > 0)
+        {
+            var layers = new List<object>();
+            foreach (var layer in pushLayers)
+            {
+                layers.Add(new
+                {
+                    slot = layer.Slot,
+                    path = layer.Path,
+                    width = layer.Width,
+                    height = layer.Height,
+                    x = layer.X,
+                    y = layer.Y,
+                    w = layer.W,
+                    h = layer.H,
+                    pixels = Convert.ToBase64String(layer.Pixels),
+                });
+            }
+
+            var pushed = await PostAsync(new { action = "push", token, target = pushTarget, layers }, ct);
+            if (pushed.TryGetProperty("error", out _))
+                Status = Text(pushed, "error");
+        }
+
+        if (Environment.TickCount64 < nextPull)
+            return;
+        nextPull = Environment.TickCount64 + 1000;
+
+        Dictionary<string, string> knownCopy;
+        lock (gate)
+            knownCopy = new Dictionary<string, string>(known);
+
+        var pulled = await PostAsync(new { action = "pull", token, known = knownCopy }, ct);
+        if (pulled.TryGetProperty("error", out _))
+        {
+            Status = Text(pulled, "error");
+            return;
+        }
+
+        var batch = ReadBatch(pulled);
+        inbox.Enqueue(batch);
+        lock (gate)
+        {
+            known.Clear();
+            foreach (var stamp in batch.Stamps)
+                known[stamp.Id] = stamp.Version;
+            foreach (var pair in batch.Unchanged)
+                known[pair.Key] = pair.Value;
+        }
+    }
+
+    private RemoteBatch ReadBatch(JsonElement doc)
+    {
+        var batch = new RemoteBatch
+        {
+            Replace = true,
+            Linked = doc.TryGetProperty("linked", out var linked) && linked.ValueKind == JsonValueKind.Number ? linked.GetInt32() : 0,
+            Status = LinkedStatus(linkedCount(doc)),
+        };
+
+        if (doc.TryGetProperty("live", out var live) && live.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in live.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } author)
+                    batch.LiveAuthors.Add(author);
+            }
+        }
+
+        if (doc.TryGetProperty("gone", out var gone) && gone.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in gone.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } author)
+                    batch.Gone.Add(author);
+            }
+        }
+
+        if (doc.TryGetProperty("unchanged", out var unchanged) && unchanged.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in unchanged.EnumerateObject())
+            {
+                if (property.Value.ValueKind == JsonValueKind.String)
+                    batch.Unchanged[property.Name] = property.Value.GetString() ?? "";
+            }
+        }
+
+        if (!doc.TryGetProperty("stamps", out var stamps) || stamps.ValueKind != JsonValueKind.Array)
+            return batch;
+
+        foreach (var item in stamps.EnumerateArray())
+        {
+            var stamp = new RemoteStamp
+            {
+                Id = Text(item, "id"),
+                Author = Text(item, "author"),
+                Target = Text(item, "target"),
+                Version = Text(item, "updated"),
+            };
+            if (stamp.Id.Length == 0 || stamp.Author.Length == 0 || stamp.Target.Length == 0)
+                continue;
+            if (!item.TryGetProperty("layers", out var layers) || layers.ValueKind != JsonValueKind.Array)
+                continue;
+
+            foreach (var layer in layers.EnumerateArray())
+            {
+                var ink = ReadLayer(layer, stamp.Author, stamp.Version);
+                if (ink != null)
+                    stamp.Layers.Add(ink);
+            }
+
+            if (stamp.Layers.Count > 0)
+                batch.Stamps.Add(stamp);
+        }
+
+        return batch;
+    }
+
+    private static UvInk? ReadLayer(JsonElement layer, string author, string version)
+    {
+        var pixels = Text(layer, "pixels");
+        if (pixels.Length == 0)
+            return null;
+
+        byte[] data;
+        try
+        {
+            data = Convert.FromBase64String(pixels);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+
+        var ink = new UvInk
+        {
+            Author = author,
+            Version = version,
+            Slot = Text(layer, "slot"),
+            Path = Text(layer, "path"),
+            Width = Number(layer, "width"),
+            Height = Number(layer, "height"),
+            X = Number(layer, "x"),
+            Y = Number(layer, "y"),
+            W = Number(layer, "w"),
+            H = Number(layer, "h"),
+            Pixels = data,
+        };
+        if (ink.W <= 0 || ink.H <= 0 || ink.Width <= 0 || ink.Height <= 0 || data.Length < ink.W * ink.H * 4)
+            return null;
+        return ink;
+    }
+
+    private static int linkedCount(JsonElement doc)
+        => doc.TryGetProperty("linked", out var value) && value.ValueKind == JsonValueKind.Number ? value.GetInt32() : 0;
+
+    private static string LinkedStatus(int linked)
+    {
+        if (linked <= 0)
+            return "No nearby Sharpie pair is linked yet.";
+        return linked + " nearby Sharpie pair" + (linked == 1 ? "" : "s") + " can see stamps.";
+    }
+
+    private async Task<JsonElement> PostAsync(object body, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "sharpie");
+        request.Headers.TryAddWithoutValidation("apikey", PublishableKey);
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + PublishableKey);
+        request.Content = JsonContent.Create(body);
+        using var response = await http.SendAsync(request, ct);
+        var doc = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+        if (doc.ValueKind != JsonValueKind.Object)
+            throw new HttpRequestException("Sharpie sync refused the request.");
+        return doc;
+    }
+
+    private static IPlayerCharacter? Find(IObjectTable objects, string hash)
+    {
+        foreach (var obj in objects)
+        {
+            if (obj is IPlayerCharacter player && CharacterHash.Of(player) == hash)
+                return player;
+        }
+
+        return null;
+    }
+
+    private static string Text(JsonElement doc, string field)
+    {
+        return doc.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()?.Trim() ?? ""
+            : "";
+    }
+
+    private static int Number(JsonElement doc, string field)
+    {
+        return doc.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var number)
+            ? number
+            : 0;
+    }
+
+    private sealed class RemoteBatch
+    {
+        public bool Replace;
+        public int Linked;
+        public string Status = "";
+        public List<string> LiveAuthors = [];
+        public List<string> Gone = [];
+        public List<RemoteStamp> Stamps = [];
+        public Dictionary<string, string> Unchanged = [];
+    }
+
+    private sealed class RemoteStamp
+    {
+        public string Id = "";
+        public string Author = "";
+        public string Target = "";
+        public string Version = "";
+        public List<UvInk> Layers = [];
+    }
+}
