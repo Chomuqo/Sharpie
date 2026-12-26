@@ -220,6 +220,8 @@ internal static class MdlPickMesh
 
     private static Vector3 ReadPosition(byte[] data, int start, byte type)
     {
+        if (type == 14 && start + 8 <= data.Length)
+            return new Vector3((float)BitConverter.ToHalf(data, start), (float)BitConverter.ToHalf(data, start + 2), (float)BitConverter.ToHalf(data, start + 4));
         if (type == 2 && start + 12 <= data.Length)
             return new Vector3(BitConverter.ToSingle(data, start), BitConverter.ToSingle(data, start + 4), BitConverter.ToSingle(data, start + 8));
         if (type == 3 && start + 12 <= data.Length)
@@ -236,6 +238,10 @@ internal static class MdlPickMesh
         return Vector2.Zero;
     }
 
+    // MDL type 0x11 stores eight byte influences as 0,4,1,5,2,6,3,7.
+    // Both attributes must use the same permutation.
+    private static int PackedLane(int i) => (i % 4) * 2 + i / 4;
+
     private static float[] ReadWeights(byte[] data, int start, byte type)
     {
         if ((type == 5 || type == 8) && start + 4 <= data.Length)
@@ -246,17 +252,10 @@ internal static class MdlPickMesh
 
         if (type == 17 && start + 8 <= data.Length)
         {
-            var raw = new ushort[4];
-            var max = 0;
-            for (var i = 0; i < 4; i++)
-            {
-                raw[i] = BitConverter.ToUInt16(data, start + i * 2);
-                if (raw[i] > max)
-                    max = raw[i];
-            }
-
-            var denom = max > 255 ? 65535f : 255f;
-            return [raw[0] / denom, raw[1] / denom, raw[2] / denom, raw[3] / denom];
+            var weights = new float[8];
+            for (var i = 0; i < 8; i++)
+                weights[i] = data[start + PackedLane(i)] / 255f;
+            return weights;
         }
 
         return [];
@@ -268,12 +267,12 @@ internal static class MdlPickMesh
             return [data[start], data[start + 1], data[start + 2], data[start + 3]];
 
         if (type == 17 && start + 8 <= data.Length)
-            return [
-                BitConverter.ToUInt16(data, start),
-                BitConverter.ToUInt16(data, start + 2),
-                BitConverter.ToUInt16(data, start + 4),
-                BitConverter.ToUInt16(data, start + 6),
-            ];
+        {
+            var indices = new ushort[8];
+            for (var i = 0; i < 8; i++)
+                indices[i] = data[start + PackedLane(i)];
+            return indices;
+        }
 
         return [];
     }
@@ -283,24 +282,23 @@ internal static class MdlPickMesh
         var boneTables = new ushort[boneTableCount][];
         if (version >= 0x01000006)
         {
-            var counts = new int[boneTableCount];
+            // Each v6 table offset is in 32-bit words from its own header.
+            var stream = reader.BaseStream;
+            var end = stream.Position + 4L * boneTableCount;
             for (var i = 0; i < boneTableCount; i++)
             {
-                reader.ReadUInt16();
-                counts[i] = reader.ReadUInt16();
-            }
-
-            for (var i = 0; i < boneTableCount; i++)
-            {
-                var table = new ushort[counts[i]];
-                for (var b = 0; b < table.Length; b++)
+                var header = stream.Position;
+                var start = header + reader.ReadUInt16() * 4L;
+                var count = reader.ReadUInt16();
+                stream.Position = start;
+                var table = new ushort[count];
+                for (var b = 0; b < count; b++)
                     table[b] = reader.ReadUInt16();
-                var pad = (4 - (int)(reader.BaseStream.Position % 4)) % 4;
-                if (pad > 0)
-                    reader.ReadBytes(pad);
                 boneTables[i] = table;
+                end = Math.Max(end, (stream.Position + 3) & ~3L);
+                stream.Position = header + 4;
             }
-
+            stream.Position = end;
             return boneTables;
         }
 

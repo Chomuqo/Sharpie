@@ -31,7 +31,6 @@ internal sealed class SkinOverlay : IDisposable
     private readonly IObjectTable objects;
     private readonly IDataManager data;
     private readonly IPluginLog log;
-    private readonly BodyPicker picker;
     private readonly Func<ICharacter, string> identify;
     private readonly Dictionary<ulong, Overlay> overlays = [];
 
@@ -40,12 +39,11 @@ internal sealed class SkinOverlay : IDisposable
     public StatusKind Kind { get; private set; } = StatusKind.Idle;
     public int StampedCount => overlays.Count;
 
-    public SkinOverlay(IObjectTable objects, IDataManager data, IPluginLog log, BodyPicker picker, Func<ICharacter, string> identify)
+    public SkinOverlay(IObjectTable objects, IDataManager data, IPluginLog log, Func<ICharacter, string> identify)
     {
         this.objects = objects;
         this.data = data;
         this.log = log;
-        this.picker = picker;
         this.identify = identify;
     }
 
@@ -376,7 +374,7 @@ internal sealed class SkinOverlay : IDisposable
         }
 
         var bindings = FindDiffuses(character);
-        var posed = picker.PoseSkin(character);
+        var posed = design.Skins;
         if (posed.Count == 0)
         {
             SetStatus("Could not read " + character.Name + "'s body mesh.", StatusKind.Bad);
@@ -437,7 +435,7 @@ internal sealed class SkinOverlay : IDisposable
                 continue;
 
             var ink = new byte[width * height * 4];
-            if (!StampProjector.BakeInk(ink, width, height, design, skin.Triangles, occluders, picker))
+            if (!StampProjector.BakeInk(ink, width, height, design, skin.Triangles, occluders))
                 continue;
 
             var crop = UvInk.Crop(LocalAuthor, binding.Slot, binding.Path, ink, width, height);

@@ -21,6 +21,7 @@ internal sealed class BodyPick
     public float U;
     public float V;
     public Vector3 World;
+    public List<PosedSkin> Skins = [];
 }
 
 internal struct PosedTri
@@ -68,10 +69,12 @@ internal sealed class BodyPicker
         this.log = log;
     }
 
-    public unsafe BodyPick? Pick(ICharacter character, Vector2 screen)
+    public unsafe BodyPick? Pick(ICharacter character, Vector2 screen, bool fresh = false)
     {
         try
         {
+            if (fresh)
+                posedCache = [];
             return PickCore(character, screen);
         }
         catch (Exception ex)
@@ -143,6 +146,7 @@ internal sealed class BodyPicker
                 var uv = tri.UvA * w + tri.UvB * u + tri.UvC * v;
                 best = new BodyPick
                 {
+                    Skins = skins,
                     Slot = skin.Diffuse,
                     Diffuse = skin.Diffuse,
                     U = Math.Clamp(uv.X, 0f, 1f),
@@ -211,6 +215,9 @@ internal sealed class BodyPicker
                         if (i0 >= vertices.Length || i1 >= vertices.Length || i2 >= vertices.Length)
                             continue;
 
+                        if (!vertices[i0].Valid || !vertices[i1].Valid || !vertices[i2].Valid)
+                            continue;
+
                         posed.Triangles.Add(new PosedTri
                         {
                             A = vertices[i0].Position,
@@ -230,6 +237,7 @@ internal sealed class BodyPicker
             PoseMiss = "Could not read " + character.Name + "'s body mesh.";
         }
 
+        skins.RemoveAll(skin => skin.Triangles.Count == 0);
         if (skins.Count == 0 && PoseMiss.Length == 0)
             PoseMiss = loadedAny
                 ? "Could not match " + character.Name + "'s skin on the body mesh."
@@ -277,46 +285,16 @@ internal sealed class BodyPicker
         return frame.HalfSize > 0.0001f;
     }
 
-    public bool Project(Vector3 world, out Vector2 screen)
-        => Project(world, out screen, out _);
-
-    public unsafe bool Project(Vector3 world, out Vector2 screen, out float clipW)
+    public static unsafe bool TryCaptureProjection(out StampProjection projection)
     {
-        screen = default;
-        clipW = 0f;
-        var manager = CameraManager.Instance();
-        if (manager == null || manager->CurrentCamera == null || manager->CurrentCamera->RenderCamera == null)
-            return false;
-
-        var device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device.Instance();
-        if (device == null || device->Width == 0 || device->Height == 0)
-            return false;
-
+        projection = default;
         var control = FFXIVClientStructs.FFXIV.Client.Game.Control.Control.Instance();
-        if (control == null)
+        var size = Dalamud.Interface.Utility.ImGuiHelpers.MainViewport.Size;
+        if (control == null || size.X < 1 || size.Y < 1)
             return false;
 
-        var clip = Vector4.Transform(new Vector4(world, 1f), ToNumerics(control->ViewProjectionMatrix));
-        if (MathF.Abs(clip.W) < 0.00001f)
-            return false;
-
-        clipW = clip.W;
-        var ndc = clip / clip.W;
-        screen = new Vector2(
-            (ndc.X + 1f) * device->Width * 0.5f,
-            (1f - ndc.Y) * device->Height * 0.5f);
-        return clip.W > 0f && float.IsFinite(screen.X) && float.IsFinite(screen.Y);
-    }
-
-    public unsafe bool TryGetCursor(out Vector2 viewport)
-    {
-        viewport = default;
-        var input = FFXIVClientStructs.FFXIV.Client.UI.UIInputData.Instance();
-        if (input == null)
-            return false;
-
-        viewport = new Vector2(input->CursorInputs.PositionX, input->CursorInputs.PositionY);
-        return viewport.X >= 0f && viewport.Y >= 0f;
+        projection = new StampProjection(ToNumerics(control->ViewProjectionMatrix), size);
+        return true;
     }
 
     private static Matrix4x4 ToNumerics(FFXIVClientStructs.FFXIV.Common.Math.Matrix4x4 matrix)
@@ -422,7 +400,7 @@ internal sealed class BodyPicker
                 var i0 = mesh.Indices[i];
                 var i1 = mesh.Indices[i + 1];
                 var i2 = mesh.Indices[i + 2];
-                if (i0 >= posed.Length || i1 >= posed.Length || i2 >= posed.Length)
+                if (i0 >= posed.Length || i1 >= posed.Length || i2 >= posed.Length || !posed[i0].Valid || !posed[i1].Valid || !posed[i2].Valid)
                     continue;
 
                 if (!Hit(origin, direction, posed[i0].Position, posed[i1].Position, posed[i2].Position, out var hitDistance, out var u, out var v))
@@ -562,7 +540,7 @@ internal sealed class BodyPicker
             var local = bind;
             var indices = i < mesh.BlendIndices.Length ? mesh.BlendIndices[i] : [];
             var weights = i < mesh.BlendWeights.Length ? mesh.BlendWeights[i] : [];
-            if (mesh.BoneTable.Length > 0 && indices.Length > 0 && weights.Length > 0)
+            if (mesh.BoneTable.Length > 0)
             {
                 var blended = Vector3.Zero;
                 var total = 0f;
@@ -587,12 +565,15 @@ internal sealed class BodyPicker
                     total += weight;
                 }
 
-                if (total > 0.0001f)
-                    local = blended / total;
+                // Never expose bind-pose triangles when live skinning failed.
+                if (!(total > 0.0001f) || !float.IsFinite(total))
+                    continue;
+                local = blended / total;
             }
 
             posed[i] = new PosedVertex
             {
+                Valid = true,
                 Position = Vector3.Transform(local, world),
                 Uv = i < mesh.Uvs.Length ? mesh.Uvs[i] : Vector2.Zero,
             };
@@ -633,7 +614,8 @@ internal sealed class BodyPicker
                 if (handle->InverseBoneMatrix != null)
                     skin = Matrix4x4.Multiply(ToMatrix(handle->InverseBoneMatrix[i]), posed);
 
-                bones[name] = skin;
+                // Face and hair partials can repeat attachment bones from the body.
+                bones.TryAdd(name, skin);
             }
         }
 
@@ -798,6 +780,7 @@ internal sealed class BodyPicker
 
     private struct PosedVertex
     {
+        public bool Valid;
         public Vector3 Position;
         public Vector2 Uv;
     }

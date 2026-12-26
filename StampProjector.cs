@@ -6,18 +6,18 @@ namespace Sharpie;
 
 internal static class StampProjector
 {
-    public static bool Bake(byte[] skin, int width, int height, StampDesign design, IReadOnlyList<PosedTri> triangles, IReadOnlyList<PosedTri> occluders, BodyPicker picker)
+    public static bool Bake(byte[] skin, int width, int height, StampDesign design, IReadOnlyList<PosedTri> triangles, IReadOnlyList<PosedTri> occluders)
     {
         if (!design.Projected || design.StampPixels < 2f || triangles.Count == 0)
             return false;
 
         var half = design.StampPixels * 0.5f;
-        var depth = BuildDepth(occluders.Count > 0 ? occluders : triangles, design, picker, half);
+        var depth = BuildDepth(occluders.Count > 0 ? occluders : triangles, design, half);
         var painted = false;
 
         foreach (var tri in triangles)
         {
-            if (!picker.Project(tri.A, out var sa, out var wa) || !picker.Project(tri.B, out var sb, out var wb) || !picker.Project(tri.C, out var sc, out var wc))
+            if (!design.Projection.Project(tri.A, out var sa, out var wa) || !design.Projection.Project(tri.B, out var sb, out var wb) || !design.Projection.Project(tri.C, out var sc, out var wc))
                 continue;
             if (!OverlapsStamp(sa, sb, sc, design, half))
                 continue;
@@ -70,19 +70,19 @@ internal static class StampProjector
         return painted;
     }
 
-    public static bool BakeInk(byte[] ink, int width, int height, StampDesign design, IReadOnlyList<PosedTri> triangles, IReadOnlyList<PosedTri> occluders, BodyPicker picker)
+    public static bool BakeInk(byte[] ink, int width, int height, StampDesign design, IReadOnlyList<PosedTri> triangles, IReadOnlyList<PosedTri> occluders)
     {
         if (!design.Projected || design.StampPixels < 2f || triangles.Count == 0)
             return false;
 
         Array.Clear(ink);
         var half = design.StampPixels * 0.5f;
-        var depth = BuildDepth(occluders.Count > 0 ? occluders : triangles, design, picker, half);
+        var depth = BuildDepth(occluders.Count > 0 ? occluders : triangles, design, half);
         var painted = false;
 
         foreach (var tri in triangles)
         {
-            if (!picker.Project(tri.A, out var sa, out var wa) || !picker.Project(tri.B, out var sb, out var wb) || !picker.Project(tri.C, out var sc, out var wc))
+            if (!design.Projection.Project(tri.A, out var sa, out var wa) || !design.Projection.Project(tri.B, out var sb, out var wb) || !design.Projection.Project(tri.C, out var sc, out var wc))
                 continue;
             if (!OverlapsStamp(sa, sb, sc, design, half))
                 continue;
@@ -153,7 +153,7 @@ internal static class StampProjector
             && maxY >= design.ScreenY - half && minY <= design.ScreenY + half;
     }
 
-    private static DepthMap BuildDepth(IReadOnlyList<PosedTri> triangles, StampDesign design, BodyPicker picker, float half)
+    private static DepthMap BuildDepth(IReadOnlyList<PosedTri> triangles, StampDesign design, float half)
     {
         var map = new DepthMap
         {
@@ -167,7 +167,7 @@ internal static class StampProjector
 
         foreach (var tri in triangles)
         {
-            if (!picker.Project(tri.A, out var a, out var wa) || !picker.Project(tri.B, out var b, out var wb) || !picker.Project(tri.C, out var c, out var wc))
+            if (!design.Projection.Project(tri.A, out var a, out var wa) || !design.Projection.Project(tri.B, out var b, out var wb) || !design.Projection.Project(tri.C, out var c, out var wc))
                 continue;
             if (!OverlapsStamp(a, b, c, design, half + 2f))
                 continue;
@@ -225,9 +225,10 @@ internal static class StampProjector
         if (MathF.Abs(wa) < 0.00001f || MathF.Abs(wb) < 0.00001f || MathF.Abs(wc) < 0.00001f)
             return false;
 
-        var i0 = b0 / wa;
-        var i1 = b1 / wb;
-        var i2 = b2 / wc;
+        // UV barycentrics are affine on the surface. Project before dividing by W.
+        var i0 = b0 * wa;
+        var i1 = b1 * wb;
+        var i2 = b2 * wc;
         var sum = i0 + i1 + i2;
         if (MathF.Abs(sum) < 0.00001f)
             return false;
@@ -239,9 +240,10 @@ internal static class StampProjector
     private static bool AffineWeights(float s0, float s1, float s2, float wa, float wb, float wc, out float b0, out float b1, out float b2)
     {
         b0 = b1 = b2 = 0f;
-        var i0 = s0 * wa;
-        var i1 = s1 * wb;
-        var i2 = s2 * wc;
+        // Recover surface barycentrics from screen-space rasterization.
+        var i0 = s0 / wa;
+        var i1 = s1 / wb;
+        var i2 = s2 / wc;
         var sum = i0 + i1 + i2;
         if (MathF.Abs(sum) < 0.00001f)
             return false;

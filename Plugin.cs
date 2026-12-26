@@ -38,7 +38,7 @@ public sealed class Plugin : IDalamudPlugin
     {
         PenumbraPaths.Bind(Interface);
         var picker = new BodyPicker(Data, Log);
-        overlay = new SkinOverlay(Objects, Data, Log, picker, CharacterHash.Of);
+        overlay = new SkinOverlay(Objects, Data, Log, CharacterHash.Of);
         guests = new PlayerSyncGuests(Interface, Objects);
         sync = new StampSync(Log, Interface.GetPluginConfigDirectory());
         ui = new SharpieUi(Textures, overlay, picker, GameGui);

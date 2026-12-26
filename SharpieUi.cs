@@ -565,9 +565,7 @@ internal sealed class SharpieUi : IDisposable
 
         var mouse = ImGui.GetMousePos();
         var viewportMouse = mouse - ImGuiHelpers.MainViewport.Pos;
-        hover = picker.Pick(player, viewportMouse);
-        if (hover == null && picker.TryGetCursor(out var gameCursor))
-            hover = picker.Pick(player, gameCursor);
+        hover = picker.Pick(player, viewportMouse, fresh: leftClick);
         var stampPixels = MathF.Max(24f, placeScale * ImGuiHelpers.MainViewport.Size.Y);
 
         var draw = ImGui.GetForegroundDrawList();
@@ -591,13 +589,12 @@ internal sealed class SharpieUi : IDisposable
         if (!leftClick || ignorePlaceClick || hover == null || ImGui.IsWindowHovered(ImGuiHoveredFlags.AnyWindow))
             return;
 
-        if (!picker.TryGetCamera(out var camera))
+        if (!picker.TryGetCamera(out var camera) || !BodyPicker.TryCaptureProjection(out var projection))
         {
             overlay.Note("Could not aim the stamp.");
             return;
         }
 
-        var deviceMouse = picker.ToDevice(viewportMouse);
         stamp(player.GameObjectId, new StampDesign
         {
             Ink = canvas.CopyPixels(),
@@ -609,9 +606,11 @@ internal sealed class SharpieUi : IDisposable
             Projected = true,
             Origin = hover.World,
             Camera = camera,
-            StampPixels = stampPixels * picker.DeviceScaleY(),
-            ScreenX = deviceMouse.X,
-            ScreenY = deviceMouse.Y,
+            Projection = projection,
+            Skins = hover.Skins,
+            StampPixels = stampPixels,
+            ScreenX = viewportMouse.X,
+            ScreenY = viewportMouse.Y,
         });
         ignorePlaceClick = true;
         hover = null;
