@@ -6,6 +6,7 @@ internal sealed class UvInk
 {
     public string Author = "";
     public string Version = "";
+    public string Group = "";
     public string Slot = "";
     public string Path = "";
     public int Width;

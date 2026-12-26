@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Dalamud.Game.ClientState.Objects.Types;
@@ -50,11 +51,29 @@ internal sealed class SkinOverlay : IDisposable
 
     public bool IsStamped(ulong id) => overlays.ContainsKey(id);
 
+    public int LocalCount(ulong id)
+        => overlays.TryGetValue(id, out var overlay)
+            ? overlay.Layers.FindAll(layer => layer.Author == LocalAuthor).Select(layer => layer.Group).Distinct().Count()
+            : 0;
+
     public bool HasLocal(ulong id)
         => overlays.TryGetValue(id, out var overlay) && overlay.Layers.Exists(layer => layer.Author == LocalAuthor);
 
     public string HashOf(ulong id)
         => overlays.TryGetValue(id, out var overlay) ? overlay.Hash : "";
+
+    public ulong IdOf(string hash)
+    {
+        if (hash.Length == 0)
+            return 0;
+        foreach (var overlay in overlays.Values)
+        {
+            if (overlay.Hash == hash)
+                return overlay.Id;
+        }
+
+        return 0;
+    }
 
     public List<UvInk> LocalLayers(ulong id)
     {
@@ -101,7 +120,7 @@ internal sealed class SkinOverlay : IDisposable
         }
     }
 
-    public void Clear(ulong id)
+    public void Clear(ulong id, bool everything = false)
     {
         if (!overlays.TryGetValue(id, out var overlay))
         {
@@ -109,7 +128,11 @@ internal sealed class SkinOverlay : IDisposable
             return;
         }
 
-        overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor);
+        if (everything)
+            overlay.Layers.Clear();
+        else
+            overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor);
+
         if (overlay.Layers.Count == 0)
         {
             overlays.Remove(id);
@@ -127,7 +150,47 @@ internal sealed class SkinOverlay : IDisposable
             return;
         }
 
-        SetStatus("Cleared your stamp on " + overlay.Name + ".", StatusKind.Good);
+        SetStatus(everything ? "Cleared " + overlay.Name + "." : "Cleared your stamp on " + overlay.Name + ".", StatusKind.Good);
+    }
+
+    public int UndoLast(ulong id)
+    {
+        if (!overlays.TryGetValue(id, out var overlay))
+            return 0;
+
+        var group = "";
+        for (var i = overlay.Layers.Count - 1; i >= 0; i--)
+        {
+            if (overlay.Layers[i].Author != LocalAuthor)
+                continue;
+            group = overlay.Layers[i].Group;
+            break;
+        }
+
+        if (group.Length == 0)
+            return 0;
+
+        overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor && layer.Group == group);
+        var left = overlay.Layers.FindAll(layer => layer.Author == LocalAuthor).Select(layer => layer.Group).Distinct().Count();
+        var character = objects.SearchById(id) as ICharacter;
+        if (overlay.Layers.Count == 0 || character == null || !Rebuild(character, overlay))
+        {
+            overlays.Remove(id);
+            Restore(overlay);
+        }
+
+        SetStatus(left == 0 ? "Removed the last stamp on " + overlay.Name + "." : left + " stamps left on " + overlay.Name + ".", StatusKind.Good);
+        return left;
+    }
+
+    public int DropBad(ulong id)
+    {
+        var left = UndoLast(id);
+        if (left == 0 && !HasLocal(id))
+            SetStatus("That stamp was refused and removed.", StatusKind.Warn);
+        else if (overlays.ContainsKey(id))
+            SetStatus("That stamp was refused and removed. " + left + " left.", StatusKind.Warn);
+        return left;
     }
 
     public void ClearAll()
@@ -335,7 +398,14 @@ internal sealed class SkinOverlay : IDisposable
         }
 
         overlay.Hash = identify(character);
-        overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor);
+        var localGroups = overlay.Layers.FindAll(layer => layer.Author == LocalAuthor).Select(layer => layer.Group).Distinct().Count();
+        if (localGroups >= 8)
+        {
+            SetStatus("Eight stamps is the limit on one person. Undo one before adding another.", StatusKind.Warn);
+            return;
+        }
+
+        var group = Environment.TickCount64.ToString();
         var painted = false;
         foreach (var binding in bindings)
         {
@@ -374,13 +444,21 @@ internal sealed class SkinOverlay : IDisposable
             if (crop == null)
                 continue;
 
+            crop.Group = group;
             overlay.Layers.Add(crop);
             painted = true;
         }
 
+        if (overlay.Layers.FindAll(layer => layer.Author == LocalAuthor).Count > 8)
+        {
+            overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor && layer.Group == group);
+            SetStatus("Eight stamps is the limit on one person. Undo one before adding another.", StatusKind.Warn);
+            return;
+        }
+
         if (!painted || !Rebuild(character, overlay))
         {
-            overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor);
+            overlay.Layers.RemoveAll(layer => layer.Author == LocalAuthor && layer.Group == group);
             if (overlay.Layers.Count == 0)
             {
                 overlays.Remove(id);
@@ -396,7 +474,8 @@ internal sealed class SkinOverlay : IDisposable
         }
 
         overlays[id] = overlay;
-        SetStatus("Stamped " + overlay.Name + ".", StatusKind.Good);
+        var count = overlay.Layers.FindAll(layer => layer.Author == LocalAuthor).Select(layer => layer.Group).Distinct().Count();
+        SetStatus("Stamped " + overlay.Name + ". " + count + (count == 1 ? " mark." : " marks."), StatusKind.Good);
         log.Information("Sharpie stamped {Name}.", overlay.Name);
     }
 

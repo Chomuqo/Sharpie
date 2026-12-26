@@ -23,9 +23,12 @@ internal sealed class StampSync : IDisposable
         Timeout = TimeSpan.FromSeconds(20),
     };
     private readonly ConcurrentQueue<RemoteBatch> inbox = new();
+    private readonly ConcurrentQueue<string> badTargets = new();
     private readonly Dictionary<string, string> known = [];
     private readonly Dictionary<string, RemoteStamp> remotes = [];
     private readonly HashSet<string> liveAuthors = [];
+    private readonly HashSet<string> hiddenSelf = [];
+    private bool hideSelfRemotes;
     private readonly Dictionary<string, long> retryAt = [];
     private readonly object gate = new();
     private readonly CancellationTokenSource stop = new();
@@ -37,6 +40,9 @@ internal sealed class StampSync : IDisposable
     private bool pendingClearAll;
     private bool syncNow = true;
     private long nextSync;
+    private string refusedPrint = "";
+    private string refusalPrint = "";
+    private int refusals;
     private Task? loop;
 
     public string Status { get; private set; } = "Sync is starting.";
@@ -75,13 +81,25 @@ internal sealed class StampSync : IDisposable
     {
         if (targetHash.Length == 0 || layers.Count == 0)
             return;
+        var print = Fingerprint(targetHash, layers);
         lock (gate)
         {
+            if (print == refusedPrint)
+                return;
+            if (print != refusalPrint)
+            {
+                refusalPrint = "";
+                refusals = 0;
+            }
+
             pendingPushTarget = targetHash;
             pendingPush = layers;
             syncNow = true;
         }
     }
+
+    public bool TryTakeBad(out string targetHash)
+        => badTargets.TryDequeue(out targetHash!);
 
     public void ClearTarget(string targetHash)
     {
@@ -91,7 +109,22 @@ internal sealed class StampSync : IDisposable
         {
             pendingClear = targetHash;
             pendingPush = null;
+            refusedPrint = "";
+            refusalPrint = "";
+            refusals = 0;
             syncNow = true;
+        }
+    }
+
+    public void HideRemotesOn(string targetHash)
+    {
+        if (targetHash.Length == 0)
+            return;
+        hideSelfRemotes = true;
+        foreach (var stamp in remotes.Values)
+        {
+            if (stamp.Target == targetHash)
+                hiddenSelf.Add(stamp.Id + ":" + stamp.Version);
         }
     }
 
@@ -101,6 +134,9 @@ internal sealed class StampSync : IDisposable
         {
             pendingClearAll = true;
             pendingPush = null;
+            refusedPrint = "";
+            refusalPrint = "";
+            refusals = 0;
             syncNow = true;
         }
     }
@@ -123,6 +159,19 @@ internal sealed class StampSync : IDisposable
                 remotes[stamp.Id] = stamp;
                 keep.Add(stamp.Id);
                 liveAuthors.Add(stamp.Author);
+                if (hideSelfRemotes && stamp.Target == self)
+                    hiddenSelf.Add(stamp.Id + ":" + stamp.Version);
+            }
+
+            if (hideSelfRemotes)
+            {
+                foreach (var pair in batch.Unchanged)
+                {
+                    if (remotes.TryGetValue(pair.Key, out var knownStamp) && knownStamp.Target == self)
+                        hiddenSelf.Add(knownStamp.Id + ":" + knownStamp.Version);
+                }
+
+                hideSelfRemotes = false;
             }
 
             var drop = new List<string>();
@@ -139,6 +188,8 @@ internal sealed class StampSync : IDisposable
         foreach (var stamp in remotes.Values)
         {
             if (stamp.Author == self || overlay.HasRemote(stamp.Target, stamp.Author, stamp.Version))
+                continue;
+            if (stamp.Target == self && hiddenSelf.Contains(stamp.Id + ":" + stamp.Version))
                 continue;
             var key = stamp.Author + ":" + stamp.Target + ":" + stamp.Version;
             if (retryAt.TryGetValue(key, out var next) && Environment.TickCount64 < next)
@@ -310,9 +361,53 @@ internal sealed class StampSync : IDisposable
         var pushed = await PostAsync(new { action = "push", token, target = pushTarget, layers }, ct);
         if (pushed.TryGetProperty("error", out _))
         {
-            Status = Text(pushed, "error");
-            Remember(pushTarget, pushLayers, "", false);
+            var error = Text(pushed, "error");
+            if (error.Contains("Bad stamp", StringComparison.Ordinal))
+            {
+                badTargets.Enqueue(pushTarget);
+                Status = "The server refused that stamp, so it was removed.";
+                return;
+            }
+
+            var print = Fingerprint(pushTarget, pushLayers);
+            var stop = false;
+            lock (gate)
+            {
+                refusals = print == refusalPrint ? refusals + 1 : 1;
+                refusalPrint = print;
+                if (refusals >= 3)
+                {
+                    refusedPrint = print;
+                    stop = true;
+                }
+            }
+
+            Status = stop
+                ? "The server refused that stamp 3 times. Change the stamp to send it again."
+                : error;
+            if (!stop)
+                Remember(pushTarget, pushLayers, "", false);
+            return;
         }
+
+        lock (gate)
+        {
+            refusalPrint = "";
+            refusals = 0;
+        }
+    }
+
+    private static string Fingerprint(string targetHash, List<UvInk> layers)
+    {
+        var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        hash.AppendData(System.Text.Encoding.UTF8.GetBytes(targetHash));
+        foreach (var layer in layers)
+        {
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(layer.Slot + "|" + layer.Path + "|" + layer.Width + "|" + layer.Height + "|" + layer.X + "|" + layer.Y + "|" + layer.W + "|" + layer.H + "|"));
+            hash.AppendData(layer.Pixels);
+        }
+
+        return Convert.ToHexString(hash.GetHashAndReset());
     }
 
     private void Remember(string pushTarget, List<UvInk>? pushLayers, string clearTarget, bool clearAll)

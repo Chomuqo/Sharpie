@@ -35,6 +35,7 @@ internal sealed class SharpieUi : IDisposable
     private string filter = "";
     private float placeScale = 0.18f;
     private bool showPaths;
+    private bool placeOpen = true;
     private bool placing;
     private bool ignorePlaceClick;
     private bool leftWasDown;
@@ -62,7 +63,7 @@ internal sealed class SharpieUi : IDisposable
         string syncStatus,
         Action<ulong, StampDesign> stamp,
         Action<ulong> clear,
-        Action clearAll)
+        Action<ulong> undoStamp)
     {
         if (!open)
         {
@@ -73,8 +74,8 @@ internal sealed class SharpieUi : IDisposable
         }
 
         PushChrome();
-        ImGui.SetNextWindowSize(new Vector2(1040, 680), ImGuiCond.FirstUseEver);
-        ImGui.SetNextWindowSizeConstraints(new Vector2(860, 560), new Vector2(1400, 1000));
+        ImGui.SetNextWindowSize(new Vector2(1100, 740), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSizeConstraints(new Vector2(720, 520), new Vector2(float.MaxValue, float.MaxValue));
 
         if (!ImGui.Begin("Sharpie", ref open, ImGuiWindowFlags.NoCollapse))
         {
@@ -93,13 +94,30 @@ internal sealed class SharpieUi : IDisposable
             selectedId = players[0].GameObjectId;
 
         var bodyHeight = Math.Max(280f, ImGui.GetContentRegionAvail().Y - 42f);
-        DrawList(players, objects, overlayState, bodyHeight);
+        const float listWidth = 230f;
+        const float placeWidth = 300f;
+        DrawList(players, objects, overlayState, listWidth, bodyHeight);
         ImGui.SameLine();
-        DrawCanvas(bodyHeight);
-        ImGui.SameLine();
-        DrawPlace(players, objects, targets, overlayState, bodyHeight, stamp, clear);
+        var canvasWidth = ImGui.GetContentRegionAvail().X;
+        if (placeOpen)
+            canvasWidth -= placeWidth + ImGui.GetStyle().ItemSpacing.X;
+        DrawCanvas(players, objects, overlayState, canvasWidth, bodyHeight, clear, undoStamp);
+        if (placeOpen)
+        {
+            ImGui.SameLine();
+            DrawPlace(players, objects, targets, overlayState, placeWidth, bodyHeight);
+        }
 
-        DrawFooter(overlayState, syncStatus, clearAll);
+        DrawFooter(players, objects, overlayState, syncStatus, clear);
+
+        if (!ImGui.GetIO().WantTextInput && ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
+        {
+            var ctrl = ImGui.GetIO().KeyCtrl;
+            if (ctrl && ImGui.IsKeyPressed(ImGuiKey.Z) && !ImGui.GetIO().KeyShift)
+                canvas.Undo();
+            else if (ctrl && (ImGui.IsKeyPressed(ImGuiKey.Y) || (ImGui.GetIO().KeyShift && ImGui.IsKeyPressed(ImGuiKey.Z))))
+                canvas.Redo();
+        }
 
         ImGui.End();
         PopChrome();
@@ -133,10 +151,14 @@ internal sealed class SharpieUi : IDisposable
 
         var badge = overlayState.StampedCount == 0 ? "none stamped" : overlayState.StampedCount + " stamped";
         var badgeSize = ImGui.CalcTextSize(badge);
-        ImGui.SetCursorScreenPos(origin + new Vector2(width - badgeSize.X - 16f, 18f));
+        ImGui.SetCursorScreenPos(origin + new Vector2(width - badgeSize.X - 16f, 8f));
         ImGui.PushStyleColor(ImGuiCol.Text, overlayState.StampedCount == 0 ? Mute : Magenta);
         ImGui.TextUnformatted(badge);
         ImGui.PopStyleColor();
+
+        ImGui.SetCursorScreenPos(origin + new Vector2(width - 86f, 26f));
+        if (ImGui.Button(placeOpen ? "Hide place" : "Place", new Vector2(74f, 22f)))
+            placeOpen = !placeOpen;
 
         ImGui.SetCursorScreenPos(origin + new Vector2(0f, 62f));
         ImGui.Dummy(new Vector2(width, 0f));
@@ -171,10 +193,10 @@ internal sealed class SharpieUi : IDisposable
         ImGui.Dummy(new Vector2(width, 0f));
     }
 
-    private void DrawList(List<IPlayerCharacter> players, IObjectTable objects, SkinOverlay overlayState, float height)
+    private void DrawList(List<IPlayerCharacter> players, IObjectTable objects, SkinOverlay overlayState, float width, float height)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Panel);
-        ImGui.BeginChild("##sharpie-list", new Vector2(230f, height), true);
+        ImGui.BeginChild("##sharpie-list", new Vector2(width, height), true);
 
         ImGui.PushStyleColor(ImGuiCol.Text, Mute);
         ImGui.TextUnformatted("NEARBY");
@@ -233,48 +255,166 @@ internal sealed class SharpieUi : IDisposable
         draw.AddText(origin + new Vector2(14f, 26f), Color(stamped ? Magenta : Mute), stamped ? meta + "  ·  stamped" : meta);
     }
 
-    private void DrawCanvas(float height)
+    private void DrawCanvas(
+        List<IPlayerCharacter> players,
+        IObjectTable objects,
+        SkinOverlay overlayState,
+        float width,
+        float height,
+        Action<ulong> clear,
+        Action<ulong> undoStamp)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Panel);
-        ImGui.BeginChild("##sharpie-canvas", new Vector2(360f, height), true);
+        ImGui.BeginChild("##sharpie-canvas", new Vector2(Math.Max(240f, width), height), true);
 
         ImGui.PushStyleColor(ImGuiCol.Text, Mute);
         ImGui.TextUnformatted("CANVAS");
         ImGui.PopStyleColor();
 
-        ImGui.SetNextItemWidth(120f);
-        ImGui.SliderFloat("Brush", ref canvas.Brush, 2f, 36f, "%.0f");
+        ImGui.SetNextItemWidth(110f);
+        ImGui.SliderFloat("Brush", ref canvas.Brush, 2f, 48f, "%.0f");
         ImGui.SameLine();
         ImGui.Checkbox("Eraser", ref canvas.Eraser);
+        ImGui.SameLine();
+        if (!canvas.CanUndo)
+            ImGui.BeginDisabled();
+        if (ImGui.Button("Undo"))
+            canvas.Undo();
+        if (!canvas.CanUndo)
+            ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (!canvas.CanRedo)
+            ImGui.BeginDisabled();
+        if (ImGui.Button("Redo"))
+            canvas.Redo();
+        if (!canvas.CanRedo)
+            ImGui.EndDisabled();
         ImGui.SameLine();
         if (ImGui.Button("Clear"))
             canvas.Clear();
 
         ImGui.ColorEdit4("Ink", ref canvas.Color, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.AlphaBar);
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(90f);
+        var opacity = canvas.Color.W;
+        if (ImGui.SliderFloat("Opacity", ref opacity, 0.05f, 1f, "%.2f"))
+            canvas.Color.W = opacity;
+
+        for (var i = 0; i < InkCanvas.Swatches.Length; i++)
+        {
+            if (i > 0)
+                ImGui.SameLine();
+            var swatch = InkCanvas.Swatches[i];
+            ImGui.PushStyleColor(ImGuiCol.Button, swatch);
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, swatch);
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, swatch);
+            if (ImGui.Button("##swatch-" + i, new Vector2(22f, 22f)))
+                canvas.Color = new Vector4(swatch.X, swatch.Y, swatch.Z, canvas.Color.W);
+            ImGui.PopStyleColor(3);
+        }
 
         RefreshCanvasTexture();
-        var side = Math.Min(ImGui.GetContentRegionAvail().X, 320f);
+        var avail = ImGui.GetContentRegionAvail();
+        const float below = 148f;
+        var side = Math.Max(120f, Math.Min(avail.X, avail.Y - below));
         var origin = ImGui.GetCursorScreenPos();
-        ImGui.InvisibleButton("##draw-surface", new Vector2(side, side));
+        ImGui.InvisibleButton("##draw-surface", new Vector2(side, side), ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight);
         var draw = ImGui.GetWindowDrawList();
         draw.AddRectFilled(origin, origin + new Vector2(side, side), Color(Rgb(0x10, 0x0C, 0x12)), 8f);
         if (canvasTexture != null)
             draw.AddImage(canvasTexture.Handle, origin, origin + new Vector2(side, side));
         draw.AddRect(origin, origin + new Vector2(side, side), Color(Line), 8f);
 
-        if (ImGui.IsItemActive() && ImGui.IsMouseDown(ImGuiMouseButton.Left))
+        if (ImGui.IsItemHovered())
         {
-            var mouse = ImGui.GetMousePos();
-            var local = (mouse - origin) / side;
-            canvas.StrokeTo(new Vector2(local.X * InkCanvas.Size, local.Y * InkCanvas.Size));
+            var wheel = ImGui.GetIO().MouseWheel;
+            if (wheel != 0f)
+                canvas.Brush = Math.Clamp(canvas.Brush + wheel * 2f, 2f, 48f);
         }
-        else if (ImGui.IsItemDeactivated())
+
+        var painting = ImGui.IsItemActive() && (ImGui.IsMouseDown(ImGuiMouseButton.Left) || ImGui.IsMouseDown(ImGuiMouseButton.Right));
+        if (painting)
         {
             canvas.BeginStroke();
+            var mouse = ImGui.GetMousePos();
+            var local = (mouse - origin) / side;
+            var erase = canvas.Eraser || ImGui.IsMouseDown(ImGuiMouseButton.Right);
+            canvas.StrokeTo(new Vector2(local.X * InkCanvas.Size, local.Y * InkCanvas.Size), erase);
+        }
+        else
+        {
+            canvas.EndStroke();
         }
 
         ImGui.PushStyleColor(ImGuiCol.Text, Mute);
-        ImGui.TextWrapped("Drag to draw. This is the mark that gets stamped.");
+        ImGui.TextWrapped("Drag to draw. Right click erases. Scroll changes the brush. Ctrl+Z undoes.");
+        ImGui.PopStyleColor();
+
+        var player = players.Find(item => item.GameObjectId == selectedId);
+        var localId = objects.LocalPlayer?.GameObjectId ?? 0;
+        var marks = player == null ? 0 : overlayState.LocalCount(player.GameObjectId);
+        var canClear = player != null && (player.GameObjectId == localId
+            ? overlayState.IsStamped(player.GameObjectId)
+            : overlayState.HasLocal(player.GameObjectId));
+
+        ImGui.SetNextItemWidth(Math.Min(220f, ImGui.GetContentRegionAvail().X));
+        ImGui.SliderFloat("Size", ref placeScale, 0.05f, 0.55f, "%.2f");
+
+        if (placing)
+        {
+            PushAccentButton();
+            if (ImGui.Button("Done", new Vector2(110f, 34f)))
+            {
+                placing = false;
+                ignorePlaceClick = false;
+                hover = null;
+            }
+            ImGui.PopStyleColor(3);
+        }
+        else
+        {
+            PushAccentButton();
+            if (ImGui.Button(marks > 0 ? "Add stamp" : "Stamp", new Vector2(140f, 34f)))
+            {
+                if (player == null)
+                    overlay.Note("Select someone from the list first.");
+                else if (!canvas.HasInk)
+                    overlay.Note("Draw something on the canvas first.");
+                else
+                {
+                    placing = true;
+                    ignorePlaceClick = true;
+                }
+            }
+            ImGui.PopStyleColor(3);
+        }
+
+        ImGui.SameLine();
+        if (marks == 0)
+            ImGui.BeginDisabled();
+        if (ImGui.Button("Undo last", new Vector2(110f, 34f)) && player != null)
+            undoStamp(player.GameObjectId);
+        if (marks == 0)
+            ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (!canClear)
+            ImGui.BeginDisabled();
+        if (ImGui.Button("Clear all", new Vector2(100f, 34f)) && player != null)
+        {
+            placing = false;
+            ignorePlaceClick = false;
+            hover = null;
+            clear(player.GameObjectId);
+        }
+        if (!canClear)
+            ImGui.EndDisabled();
+
+        ImGui.PushStyleColor(ImGuiCol.Text, placing ? Magenta : Mute);
+        ImGui.TextWrapped(player == null
+            ? "Select someone, then stamp."
+            : placing
+                ? "Click the body for each mark. Right click or Esc leaves placement. " + marks + " on them now."
+                : (marks == 0 ? "Stamp, then click the body. You can place more than one." : marks + " marks on them. Add another, or undo the last."));
         ImGui.PopStyleColor();
 
         ImGui.EndChild();
@@ -286,16 +426,18 @@ internal sealed class SharpieUi : IDisposable
         IObjectTable objects,
         ITargetManager targets,
         SkinOverlay overlayState,
-        float height,
-        Action<ulong, StampDesign> stamp,
-        Action<ulong> clear)
+        float width,
+        float height)
     {
         ImGui.PushStyleColor(ImGuiCol.ChildBg, Panel);
-        ImGui.BeginChild("##sharpie-place", new Vector2(0f, height), true);
+        ImGui.BeginChild("##sharpie-place", new Vector2(width, height), true);
 
         ImGui.PushStyleColor(ImGuiCol.Text, Mute);
         ImGui.TextUnformatted("PLACE");
         ImGui.PopStyleColor();
+        ImGui.SameLine();
+        if (ImGui.SmallButton("Hide"))
+            placeOpen = false;
 
         var target = targets.Target as IPlayerCharacter;
         if (target != null && target.CurrentDistance <= 40f)
@@ -328,8 +470,6 @@ internal sealed class SharpieUi : IDisposable
         ImGui.PopStyleColor();
 
         var hits = SkinProbe.Read(player);
-        ImGui.SliderFloat("Size", ref placeScale, 0.05f, 0.55f, "%.2f");
-
         var hit = hover != null
             ? hits.Find(item => item.Diffuse.Equals(hover.Diffuse, StringComparison.OrdinalIgnoreCase))
             : hits.Find(item => item.Diffuse.Length > 0);
@@ -347,48 +487,9 @@ internal sealed class SharpieUi : IDisposable
             DrawSkinPreview(hit.Diffuse);
         }
 
-        var stamped = overlayState.IsStamped(player.GameObjectId);
-        ImGui.Spacing();
-        if (placing)
-        {
-            PushAccentButton();
-            if (ImGui.Button("Cancel", new Vector2(140f, 34f)))
-            {
-                placing = false;
-                ignorePlaceClick = false;
-                hover = null;
-            }
-            ImGui.PopStyleColor(3);
-        }
-        else
-        {
-            PushAccentButton();
-            if (ImGui.Button(stamped ? "Stamp again" : "Stamp", new Vector2(140f, 34f)))
-            {
-                if (!canvas.HasInk)
-                    overlay.Note("Draw something on the canvas first.");
-                else
-                {
-                    placing = true;
-                    ignorePlaceClick = true;
-                }
-            }
-            ImGui.PopStyleColor(3);
-        }
-
-        ImGui.SameLine();
-        if (ImGui.Button("Clear", new Vector2(110f, 34f)))
-        {
-            placing = false;
-            ignorePlaceClick = false;
-            hover = null;
-            clear(player.GameObjectId);
-        }
-
-        ImGui.PushStyleColor(ImGuiCol.Text, placing ? Magenta : Mute);
-        ImGui.TextWrapped(placing
-            ? "Click their body to put the mark there. Right click cancels."
-            : "Stamp, then hover the mark over the body and click.");
+        var marks = overlayState.LocalCount(player.GameObjectId);
+        ImGui.PushStyleColor(ImGuiCol.Text, Mute);
+        ImGui.TextWrapped(marks == 0 ? "No marks of yours on them." : marks + " of your marks on them.");
         ImGui.PopStyleColor();
 
         ImGui.Spacing();
@@ -512,8 +613,7 @@ internal sealed class SharpieUi : IDisposable
             ScreenX = deviceMouse.X,
             ScreenY = deviceMouse.Y,
         });
-        placing = false;
-        ignorePlaceClick = false;
+        ignorePlaceClick = true;
         hover = null;
     }
 
@@ -572,14 +672,24 @@ internal sealed class SharpieUi : IDisposable
         return dest;
     }
 
-    private static void DrawFooter(SkinOverlay overlayState, string syncStatus, Action clearAll)
+    private void DrawFooter(List<IPlayerCharacter> players, IObjectTable objects, SkinOverlay overlayState, string syncStatus, Action<ulong> clear)
     {
         ImGui.Spacing();
-        if (overlayState.StampedCount == 0)
+        var player = players.Find(item => item.GameObjectId == selectedId);
+        var localId = objects.LocalPlayer?.GameObjectId ?? 0;
+        var canClear = player != null && (player.GameObjectId == localId
+            ? overlayState.IsStamped(player.GameObjectId)
+            : overlayState.HasLocal(player.GameObjectId));
+        if (!canClear)
             ImGui.BeginDisabled();
-        if (ImGui.Button("Clear all"))
-            clearAll();
-        if (overlayState.StampedCount == 0)
+        if (ImGui.Button("Clear all") && player != null)
+        {
+            placing = false;
+            ignorePlaceClick = false;
+            hover = null;
+            clear(player.GameObjectId);
+        }
+        if (!canClear)
             ImGui.EndDisabled();
         ImGui.SameLine();
         ImGui.PushStyleColor(ImGuiCol.Text, Mute);

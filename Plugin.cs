@@ -31,6 +31,7 @@ public sealed class Plugin : IDalamudPlugin
     private ulong pendingStamp;
     private StampDesign? pendingDesign;
     private ulong pendingClear;
+    private ulong pendingUndo;
     private bool pendingClearAll;
 
     public Plugin()
@@ -92,6 +93,7 @@ public sealed class Plugin : IDalamudPlugin
             pendingStamp = 0;
             pendingDesign = null;
             pendingClear = 0;
+            pendingUndo = 0;
             overlay.ClearAll();
             sync.ClearAll();
         }
@@ -99,10 +101,31 @@ public sealed class Plugin : IDalamudPlugin
         {
             var id = pendingClear;
             pendingClear = 0;
+            var selfId = Objects.LocalPlayer?.GameObjectId ?? 0;
+            var wipeSelf = id != 0 && id == selfId;
             var hash = overlay.HashOf(id);
-            overlay.Clear(id);
+            if (hash.Length == 0 && wipeSelf && Objects.LocalPlayer is IPlayerCharacter selfPlayer)
+                hash = CharacterHash.Of(selfPlayer);
+            overlay.Clear(id, wipeSelf);
             if (hash.Length > 0)
+            {
                 sync.ClearTarget(hash);
+                if (wipeSelf)
+                    sync.HideRemotesOn(hash);
+            }
+        }
+        else if (pendingUndo != 0)
+        {
+            var id = pendingUndo;
+            pendingUndo = 0;
+            var hash = overlay.HashOf(id);
+            var left = overlay.UndoLast(id);
+            if (hash.Length == 0)
+                hash = overlay.HashOf(id);
+            if (hash.Length > 0 && left == 0)
+                sync.ClearTarget(hash);
+            else if (left > 0)
+                sync.Push(hash.Length > 0 ? hash : overlay.HashOf(id), overlay.LocalLayers(id));
         }
 
         if (pendingStamp != 0)
@@ -117,6 +140,31 @@ public sealed class Plugin : IDalamudPlugin
             }
 
             pendingDesign = null;
+        }
+
+        while (sync.TryTakeBad(out var badHash))
+        {
+            var id = overlay.IdOf(badHash);
+            if (id == 0)
+            {
+                foreach (var obj in Objects)
+                {
+                    if (obj is IPlayerCharacter player && CharacterHash.Of(player) == badHash)
+                    {
+                        id = player.GameObjectId;
+                        break;
+                    }
+                }
+            }
+
+            if (id == 0)
+                continue;
+
+            var left = overlay.DropBad(id);
+            if (left == 0)
+                sync.ClearTarget(badHash);
+            else
+                sync.Push(badHash, overlay.LocalLayers(id));
         }
 
         overlay.Tick();
@@ -147,6 +195,6 @@ public sealed class Plugin : IDalamudPlugin
                 pendingDesign = design;
             },
             id => pendingClear = id,
-            () => pendingClearAll = true);
+            id => pendingUndo = id);
     }
 }

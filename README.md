@@ -16,6 +16,8 @@ https://raw.githubusercontent.com/Chomuqo/Sharpie/main/pluginmaster.json
 
 ## Use
 
-`/sharpie` opens the stamp window. Draw on the canvas, click Stamp, then click the body.
+`/sharpie` opens the stamp window. Draw on the canvas, click Stamp, then click the body. You can place more than one mark. Undo last removes the newest one.
+
+Clear all on yourself removes every mark on your skin. Clear all on someone else removes only the marks you put on them.
 
 Both people need Sharpie, and PlayerSync needs to be syncing you with each other. The footer has to say a Sharpie pair is linked before the other person can see the stamp. Clear puts the original skin back.

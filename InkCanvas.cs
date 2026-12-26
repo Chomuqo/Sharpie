@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Numerics;
 
 namespace Sharpie;
@@ -6,14 +7,28 @@ namespace Sharpie;
 internal sealed class InkCanvas
 {
     public const int Size = 384;
+    public static readonly Vector4[] Swatches =
+    [
+        new(1f, 0.24f, 0.71f, 1f),
+        new(1f, 0.92f, 0.22f, 1f),
+        new(0.20f, 0.85f, 0.95f, 1f),
+        new(0.35f, 0.95f, 0.55f, 1f),
+        new(1f, 1f, 1f, 1f),
+        new(0.08f, 0.08f, 0.08f, 1f),
+    ];
 
     public byte[] Pixels { get; } = new byte[Size * Size * 4];
     public bool Dirty { get; private set; } = true;
     public Vector4 Color = new(1f, 0.24f, 0.71f, 1f);
     public float Brush = 10f;
     public bool Eraser;
+    public bool CanUndo => undo.Count > 0;
+    public bool CanRedo => redo.Count > 0;
 
+    private readonly Stack<byte[]> undo = new();
+    private readonly Stack<byte[]> redo = new();
     private Vector2? last;
+    private bool stroking;
 
     public bool HasInk
     {
@@ -31,16 +46,37 @@ internal sealed class InkCanvas
 
     public void Clear()
     {
+        if (!HasInk)
+            return;
+        Remember();
         Array.Clear(Pixels);
         Dirty = true;
         last = null;
+        stroking = false;
     }
 
     public void MarkClean() => Dirty = false;
 
-    public void BeginStroke() => last = null;
+    public void BeginStroke()
+    {
+        if (stroking)
+            return;
+        Remember();
+        stroking = true;
+        last = null;
+    }
 
-    public void StrokeTo(Vector2 point)
+    public void EndStroke()
+    {
+        stroking = false;
+        last = null;
+    }
+
+    public void Undo() => Swap(undo, redo);
+
+    public void Redo() => Swap(redo, undo);
+
+    public void StrokeTo(Vector2 point, bool erase)
     {
         point.X = Math.Clamp(point.X, 0f, Size - 1);
         point.Y = Math.Clamp(point.Y, 0f, Size - 1);
@@ -49,11 +85,11 @@ internal sealed class InkCanvas
             var delta = point - previous;
             var steps = Math.Max(1, (int)MathF.Ceiling(delta.Length()));
             for (var i = 1; i <= steps; i++)
-                Dab(previous + delta * (i / (float)steps));
+                Dab(previous + delta * (i / (float)steps), erase);
         }
         else
         {
-            Dab(point);
+            Dab(point, erase);
         }
 
         last = point;
@@ -67,7 +103,39 @@ internal sealed class InkCanvas
         return copy;
     }
 
-    private void Dab(Vector2 point)
+    private void Remember()
+    {
+        var copy = new byte[Pixels.Length];
+        Buffer.BlockCopy(Pixels, 0, copy, 0, Pixels.Length);
+        undo.Push(copy);
+        if (undo.Count > 24)
+        {
+            var kept = new Stack<byte[]>();
+            for (var i = 0; i < 24; i++)
+                kept.Push(undo.Pop());
+            undo.Clear();
+            while (kept.Count > 0)
+                undo.Push(kept.Pop());
+        }
+
+        redo.Clear();
+    }
+
+    private void Swap(Stack<byte[]> from, Stack<byte[]> to)
+    {
+        if (from.Count == 0)
+            return;
+        var current = new byte[Pixels.Length];
+        Buffer.BlockCopy(Pixels, 0, current, 0, Pixels.Length);
+        to.Push(current);
+        var previous = from.Pop();
+        Buffer.BlockCopy(previous, 0, Pixels, 0, Pixels.Length);
+        Dirty = true;
+        last = null;
+        stroking = false;
+    }
+
+    private void Dab(Vector2 point, bool erase)
     {
         var radius = Math.Max(1f, Brush);
         var minX = Math.Max(0, (int)MathF.Floor(point.X - radius));
@@ -93,7 +161,7 @@ internal sealed class InkCanvas
                 var edge = 1f - MathF.Sqrt(distSq) / radius;
                 var alpha = (byte)Math.Clamp((int)(edge * Color.W * 255f), 0, 255);
                 var i = (y * Size + x) * 4;
-                if (Eraser)
+                if (erase)
                 {
                     var keep = 255 - alpha;
                     Pixels[i + 3] = (byte)(Pixels[i + 3] * keep / 255);
